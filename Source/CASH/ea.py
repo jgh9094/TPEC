@@ -52,7 +52,6 @@ from sklearn.ensemble import RandomForestRegressor, ExtraTreesRegressor, Gradien
 from sklearn.svm import SVC, SVR, LinearSVR
 from sklearn.neighbors import KNeighborsClassifier, KNeighborsRegressor
 from sklearn.neural_network import MLPClassifier, MLPRegressor
-from sklearn.calibration import CalibratedClassifierCV
 from sklearn.discriminant_analysis import LinearDiscriminantAnalysis, QuadraticDiscriminantAnalysis
 from sklearn.gaussian_process import GaussianProcessClassifier, GaussianProcessRegressor
 from sklearn.linear_model import (
@@ -213,8 +212,8 @@ def build_estimator(component_name: str, eval_kwargs: Dict[str, Any], classifica
       * ``BAG``, ``LR``, ``SGD``, ``LGBM`` (classification) and ``BAG``, ``LGBM``, ``TS`` (regression) -- ``n_jobs=1``
         for the same reason as ``XGB``: each fold is already one Ray task, and these estimators would otherwise fan
         out over every core on the node. The sets are in SINGLE_JOB_CLASSIFIERS and SINGLE_JOB_REGRESSORS.
-      * ``LSVC``, ``PA`` -- wrapped in a sigmoid ``CalibratedClassifierCV`` (3-fold), because neither
-        exposes ``predict_proba`` and ROC-AUC scoring needs probabilities.
+      * ``LSVC``, ``PA`` -- built as plain LinearSVC / PassiveAggressiveClassifier. Neither has ``predict_proba``,
+        so a classification run cannot score them; ``_build_pipeline_space`` leaves them out (NO_PROBA_CLASSIFIERS).
 
     Args:
         component_name (str): The component identifier (its ModelParams.get_model_type()).
@@ -234,10 +233,12 @@ def build_estimator(component_name: str, eval_kwargs: Dict[str, Any], classifica
     if component_name == "SVR":
         return SVR(**kwargs)
     table = COMPONENT_CLASSES if classification else COMPONENT_CLASSES_REGRESSION
-    estimator = table[component_name](**kwargs)
-    if component_name in ("LSVC", "PA"):
-        return CalibratedClassifierCV(estimator, method="sigmoid", cv=3)
-    return estimator
+    return table[component_name](**kwargs)
+
+
+# Classifiers without predict_proba. The classification objectives (log loss, ROC-AUC) need probabilities, so these
+# are left out of the default (empty) predictor allow-list, and naming one in the allow-list is an error.
+NO_PROBA_CLASSIFIERS = frozenset({"LSVC", "PA"})
 
 
 # Node whose evolved scaler must respect the numeric/categorical split (School-B scaling).
@@ -813,8 +814,12 @@ class EA(BaseEA):
         passthrough), while ``self.pipeline_space`` holds the lightweight
         ``{node: {component: param_space}}`` metadata that CASH_TPE consumes.
 
+        For classification, the predictors without ``predict_proba`` (NO_PROBA_CLASSIFIERS) are left out of the
+        default (empty) allow-list.
+
         Raises:
-            ValueError: if a node's allow-list names a component the node's registry does not offer.
+            ValueError: if a node's allow-list names a component the node's registry does not offer, or, for
+                classification, a predictor without ``predict_proba``.
         """
         assert self.data_ctx is not None, "DataContext must be built before the pipeline space."
 
@@ -836,6 +841,13 @@ class EA(BaseEA):
                 name = instance.get_model_type()
                 if allowed and name not in allowed:
                     continue  # user restricted this step to a subset that excludes this component
+                if node == PREDICTOR_NODE and self.classification and name in NO_PROBA_CLASSIFIERS:
+                    if allowed:
+                        raise ValueError(
+                            f"Predictor '{name}' has no predict_proba, so it cannot be scored with "
+                            f"'{self.objective}'. Remove it from the predictor allow-list."
+                        )
+                    continue  # the default (every registered predictor) skips it
                 node_ops[name] = instance
                 node_space[name] = instance.param_space
             # fail loudly if the user asked for a component this node cannot provide (typo / wrong step)
