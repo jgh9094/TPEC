@@ -446,7 +446,7 @@ class EA(BaseEA):
                 # completely (see finalize below), so it cannot survive into the population.
                 if error < 0.0:
                     pop_results[model_id]['error'] = True
-                    print(f"Model {model_id} failed on a fold (fitness penalized to 0.0).", flush=True)
+                    print(f"Model {model_id} failed on a fold (fitness penalized to {self.error_penalty}).", flush=True)
 
                 # store this fold's performance in its fold slot for the corresponding pipeline
                 pop_results[model_id]['train_acc'][fold_idx] = train_acc
@@ -1017,12 +1017,7 @@ class EA(BaseEA):
             return KNeighborsClassifier(**eval_params, n_jobs=self.cores)
         elif model_type == 'MLP':
             eval_params = MLPClassifierParams(self.data_ctx).eval_parameters(model_params, random_state=self.seed)
-            layers = (eval_params['layer_1'],
-                      eval_params['layer_2'],
-                      eval_params['layer_3'],
-                      eval_params['layer_4'],
-                      eval_params['layer_5'])
-            return MLPClassifier(hidden_layer_sizes=layers,
+            return MLPClassifier(hidden_layer_sizes=eval_params['hidden_layer_sizes'],
                                  activation=eval_params['activation'],
                                  solver=eval_params['solver'],
                                  alpha=eval_params['alpha'],
@@ -1057,12 +1052,7 @@ class EA(BaseEA):
             return KNeighborsRegressor(**eval_params, n_jobs=self.cores)
         elif model_type == 'MLP':
             eval_params = MLPRegressorParams(self.data_ctx).eval_parameters(model_params, random_state=self.seed)
-            layers = (eval_params['layer_1'],
-                      eval_params['layer_2'],
-                      eval_params['layer_3'],
-                      eval_params['layer_4'],
-                      eval_params['layer_5'])
-            return MLPRegressor(hidden_layer_sizes=layers,
+            return MLPRegressor(hidden_layer_sizes=eval_params['hidden_layer_sizes'],
                                 activation=eval_params['activation'],
                                 solver=eval_params['solver'],
                                 alpha=eval_params['alpha'],

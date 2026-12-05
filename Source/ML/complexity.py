@@ -16,19 +16,33 @@
 import warnings
 
 import numpy as np
+from lightgbm import LGBMClassifier, LGBMRegressor
 from sklearn.base import is_classifier, is_regressor
+from sklearn.calibration import CalibratedClassifierCV
+from sklearn.discriminant_analysis import LinearDiscriminantAnalysis, QuadraticDiscriminantAnalysis
 from sklearn.ensemble import (
     RandomForestClassifier, ExtraTreesClassifier, GradientBoostingClassifier,
     RandomForestRegressor, ExtraTreesRegressor, GradientBoostingRegressor,
+    AdaBoostClassifier, BaggingClassifier, HistGradientBoostingClassifier,
+    AdaBoostRegressor, BaggingRegressor, HistGradientBoostingRegressor,
 )
 from sklearn.feature_selection import SelectorMixin
+from sklearn.gaussian_process import GaussianProcessClassifier, GaussianProcessRegressor
+from sklearn.linear_model import (
+    LogisticRegression, PassiveAggressiveClassifier, SGDClassifier,
+    SGDRegressor, Ridge, Lasso, ElasticNet, Lars, LassoLars, BayesianRidge, ARDRegression, TheilSenRegressor,
+)
+from sklearn.multiclass import OneVsRestClassifier
+from sklearn.naive_bayes import BernoulliNB, GaussianNB, MultinomialNB
 from sklearn.neighbors import KNeighborsClassifier, KNeighborsRegressor
 from sklearn.neural_network import MLPClassifier, MLPRegressor
 from sklearn.pipeline import FeatureUnion, Pipeline
-from sklearn.svm import SVC, SVR
+from sklearn.svm import SVC, SVR, LinearSVC, LinearSVR
+from sklearn.tree import DecisionTreeClassifier, DecisionTreeRegressor
 from xgboost import XGBRegressor
 
 from Source.ML.classifiers import AnyLabelXGBClassifier
+from Source.ML.regressor import FractionalLars, FractionalOMP
 
 
 def tree_complexity(tree) -> int:
@@ -65,6 +79,61 @@ def mlp_complexity(mlp) -> int:
     return int(sum(coef.size + intercept.size for coef, intercept in zip(mlp.coefs_, mlp.intercepts_)))
 
 
+def linear_model_complexity(model) -> int:
+    # the nonzero coefficients and nonzero intercepts, as TPOT counts them (_count_nonzero_coefficients_and_intercept):
+    # a sparse model (Lasso, OMP, L1 penalty) is only charged for the features it uses, and a model fitted without an
+    # intercept (intercept_ is then 0.0) is not charged for one
+    return int(np.count_nonzero(model.coef_) + np.count_nonzero(model.intercept_))
+
+
+def calibrated_complexity(calibrated) -> int:
+    # CalibratedClassifierCV fits one base estimator per internal CV fold; score each of them
+    return int(sum(calculate_model_complexity(c.estimator) for c in calibrated.calibrated_classifiers_))
+
+
+def tree_ensemble_complexity(ensemble) -> int:
+    # bagging and AdaBoost keep one fitted decision tree per member in estimators_
+    return int(sum(tree_complexity(tree) for tree in ensemble.estimators_))
+
+
+def gaussian_nb_complexity(nb) -> int:
+    # per-class feature means and variances
+    return int(nb.theta_.size + nb.var_.size)
+
+
+def discrete_nb_complexity(nb) -> int:
+    # BernoulliNB and MultinomialNB store per-class feature log-probabilities and class log-priors
+    return int(nb.feature_log_prob_.size + nb.class_log_prior_.size)
+
+
+def qda_complexity(qda) -> int:
+    # per-class means plus the rotation and scaling matrices that describe each class's covariance
+    return int(qda.means_.size + sum(r.size for r in qda.rotations_) + sum(s.size for s in qda.scalings_))
+
+
+def hist_gradient_boosting_complexity(hgb) -> int:
+    # one tree per boosting iteration and class; every node counts with the same 5 parameters as tree_complexity
+    return int(sum(len(predictor.nodes) for iteration in hgb._predictors for predictor in iteration) * 5)
+
+
+def lightgbm_complexity(lgbm) -> int:
+    # a tree with n leaves has 2n - 1 nodes (leaves plus internal splits); 5 parameters per node as above
+    trees = lgbm.booster_.dump_model()["tree_info"]
+    return int(sum(2 * tree["num_leaves"] - 1 for tree in trees) * 5)
+
+
+def gaussian_process_classifier_complexity(gpc) -> int:
+    # every binary GP (one per class under one-vs-rest) stores its training inputs and fitted kernel
+    base = gpc.base_estimator_
+    binaries = base.estimators_ if isinstance(base, OneVsRestClassifier) else [base]
+    return int(sum(b.X_train_.size + b.kernel_.theta.size for b in binaries))
+
+
+def gaussian_process_regressor_complexity(gpr) -> int:
+    # one fitted GP stores its training inputs and fitted kernel (no one-vs-rest part as in the classifier)
+    return int(gpr.X_train_.size + gpr.kernel_.theta.size)
+
+
 COMPLEXITY_PER_ESTIMATOR = {
     RandomForestClassifier: forest_complexity,
     RandomForestRegressor: forest_complexity,
@@ -80,6 +149,40 @@ COMPLEXITY_PER_ESTIMATOR = {
     MLPRegressor: mlp_complexity,
     AnyLabelXGBClassifier: xgboost_complexity,
     XGBRegressor: xgboost_complexity,
+    LogisticRegression: linear_model_complexity,
+    SGDClassifier: linear_model_complexity,
+    LinearSVC: linear_model_complexity,
+    PassiveAggressiveClassifier: linear_model_complexity,
+    LinearDiscriminantAnalysis: linear_model_complexity,
+    CalibratedClassifierCV: calibrated_complexity,
+    DecisionTreeClassifier: tree_complexity,
+    BaggingClassifier: tree_ensemble_complexity,
+    AdaBoostClassifier: tree_ensemble_complexity,
+    GaussianNB: gaussian_nb_complexity,
+    BernoulliNB: discrete_nb_complexity,
+    MultinomialNB: discrete_nb_complexity,
+    QuadraticDiscriminantAnalysis: qda_complexity,
+    HistGradientBoostingClassifier: hist_gradient_boosting_complexity,
+    LGBMClassifier: lightgbm_complexity,
+    GaussianProcessClassifier: gaussian_process_classifier_complexity,
+    DecisionTreeRegressor: tree_complexity,
+    BaggingRegressor: tree_ensemble_complexity,
+    AdaBoostRegressor: tree_ensemble_complexity,
+    HistGradientBoostingRegressor: hist_gradient_boosting_complexity,
+    LGBMRegressor: lightgbm_complexity,
+    SGDRegressor: linear_model_complexity,
+    LinearSVR: linear_model_complexity,
+    Ridge: linear_model_complexity,
+    Lasso: linear_model_complexity,
+    ElasticNet: linear_model_complexity,
+    Lars: linear_model_complexity,
+    LassoLars: linear_model_complexity,
+    FractionalOMP: linear_model_complexity,
+    FractionalLars: linear_model_complexity,
+    BayesianRidge: linear_model_complexity,
+    ARDRegression: linear_model_complexity,
+    TheilSenRegressor: linear_model_complexity,
+    GaussianProcessRegressor: gaussian_process_regressor_complexity,
 }
 
 

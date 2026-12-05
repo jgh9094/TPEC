@@ -69,8 +69,8 @@ per estimator, with an identical signature so the EA can dispatch any of them un
 
 Each returns `(id, train_score, val_score, status)` where `status = 1.0` on success and `-1.0` if
 the fit/score raised (scores returned as `0.0/0.0`, but the EA overwrites an errored individual's
-performance with the mode's full penalty). The `cv_mlp` / `cv_mlp_reg` tasks recombine the evolved
-per-layer genes `layer_1..layer_5` into scikit-learn's `hidden_layer_sizes` tuple. `model_params`
+performance with the mode's full penalty). The `cv_mlp` / `cv_mlp_reg` tasks read `hidden_layer_sizes`
+(the first `n_hidden_layers` evolved widths, from `eval_parameters`). `model_params`
 already contains `random_state` when the caller seeded it (see below).
 
 These functions receive already-preprocessed fold arrays — the preprocessing happened once in
@@ -211,7 +211,7 @@ With `checkpoint_every_generation` on (the default), `BaseEA._checkpoint`
 ([Source/Base/base_ea.py](Source/Base/base_ea.py)) refits the best-so-far model after the initial
 population and after every generation, and writes one row to `checkpoints.csv`. The columns and rules are
 the same as in [CASH's checkpoint section](Source/CASH/ea.md#per-generation-test-checkpoints), except
-that HPO has no TPE-selection columns (`tpe_ready`, `tpe_selection_tournaments`, `fitness_tournaments`).
+that HPO has no `tpe_ready` column.
 
 In short: the search never reads the checkpoint scores (`Test/test_checkpoints.py` checks this); the
 model is refit only when the best entry changes; a failed refit is recorded in `refit_error` and never

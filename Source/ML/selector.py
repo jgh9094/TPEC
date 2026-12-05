@@ -10,8 +10,8 @@
 # operator identifier (get_model_type).
 #
 # The selector operates on the CURRENT feature representation (i.e. after the transformer
-# stage), so it may be selecting among transformed features (PCA components, polynomial
-# terms, ...) rather than the original inputs -- see the pipeline spec.
+# stage), so it may be selecting among transformed features (PCA components, binned
+# features, ...) rather than the original inputs -- see the pipeline spec.
 #
 # "passthrough" is represented at the stage level by the literal string (see the SELECTORS
 # registry at the bottom), not as a class.
@@ -49,9 +49,8 @@ class SelectPercentileParams(ModelParams):
     sklearn.feature_selection.SelectPercentile -- keeps the top ``percentile`` percent of
     features by univariate score.
 
-    The upper bound is 100 (SelectPercentile's hard maximum). Random sampling uses
-    rng.integers with an EXCLUSIVE upper bound, so it reaches at most 99; the exact value
-    100 is still attainable via the shift mutation, which clips to bounds[1] inclusively.
+    The upper bound is 100 (SelectPercentile's hard maximum). Integer bounds are inclusive, so
+    100 (keep every feature) can be sampled as well as reached by mutation.
     """
     def __init__(self, ctx: DataContext, offset: float = 1.0e-4):
         super().__init__(param_space={

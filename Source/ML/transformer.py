@@ -87,28 +87,6 @@ class BinarizerParams(ModelParams):
 
 
 @typechecked
-class PolynomialFeaturesParams(ModelParams):
-    """
-    sklearn.preprocessing.PolynomialFeatures -- generates polynomial and interaction terms.
-    """
-    def __init__(self, ctx: DataContext, offset: float = 1.0e-4):
-        super().__init__(param_space={
-            'degree': IntParam(bounds=(2, 3), type='int'),
-            'interaction_only': CatParam(bounds=('True', 'False'), type='cat'),
-            'include_bias': CatParam(bounds=('True', 'False'), type='cat'),
-        })
-
-    def eval_parameters(self, model_params: Dict[str, Any], random_state: Optional[int] = None) -> Dict[str, Any]:
-        """ Maps the genotype to scikit-learn PolynomialFeatures kwargs. """
-        return {'degree': model_params['degree'],
-                'interaction_only': model_params['interaction_only'] == 'True',
-                'include_bias': model_params['include_bias'] == 'True'}
-
-    def get_model_type(self) -> str:
-        return "PolynomialFeatures"
-
-
-@typechecked
 class PCAParams(ModelParams):
     """
     sklearn.decomposition.PCA -- projects data onto orthogonal principal components.
@@ -152,7 +130,7 @@ class FastICAParams(ModelParams):
             'n_components': IntParam(bounds=(1, ctx.n_features), type='int'),
             'algorithm': CatParam(bounds=('parallel', 'deflation'), type='cat'),
             'fun': CatParam(bounds=('logcosh', 'exp', 'cube'), type='cat'),
-            'max_iter': IntParam(bounds=(200, 1001), type='int'),
+            'max_iter': IntParam(bounds=(200, 1000), type='int'),
         })
 
     def eval_parameters(self, model_params: Dict[str, Any], random_state: Optional[int] = None) -> Dict[str, Any]:
@@ -365,7 +343,6 @@ class PowerTransformerParams(ModelParams):
 TRANSFORMERS = (
     KBinsDiscretizerParams,
     BinarizerParams,
-    PolynomialFeaturesParams,
     PCAParams,
     FastICAParams,
     FeatureAgglomerationParams,

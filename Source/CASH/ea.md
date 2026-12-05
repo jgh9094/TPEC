@@ -23,7 +23,10 @@ feature_scaling → feature_engineering → feature_selection → predictor
 
 Each of the first three nodes may be `passthrough` (skipped); the predictor is mandatory. The
 genotype is therefore *structural* (which component per node) **and** *parametric* (that
-component's params). Objective: 5-fold CV ROC-AUC (classification) or R² (regression).
+component's params). Objective: 5-fold CV score. For classification the score is ROC-AUC by default;
+`objective="log_loss"` maximizes the negative mean log loss instead (higher is still better), see
+[Classification objective](#classification-objective). For regression it is the negative RMSE (`objective="rmse"`)
+or R² (`objective="r2"`), see [Regression objective](#regression-objective).
 
 ---
 
@@ -82,10 +85,10 @@ runnable scikit-learn `Pipeline`:
   is allowed. Order defines pipeline execution order *and* the TPE architecture-key order.
 - `build_estimator(component_name, eval_kwargs, classification)`
   ([ea.py:137](Source/CASH/ea.py#L137)) — instantiate one node's scikit-learn estimator from its
-  `eval_parameters` kwargs. Handles the few special cases: `MLP` recombines `layer_1..layer_5` into
-  `hidden_layer_sizes`; `KSVC` adds `probability=True`; `XGB` sets `n_jobs=1` (one Ray task per fold,
-  so xgboost gets one thread). The predictor table is chosen by `classification`, and its XGB
-  classifier is `AnyLabelXGBClassifier`, which accepts any label coding.
+  `eval_parameters` kwargs. Handles the few special cases: `KSVC` adds `probability=True`; `XGB`, `BAG`, `LR`, `SGD` and `LGBM` set `n_jobs=1`
+  (one Ray task per fold, so each estimator gets one thread); `LSVC` and `PA`, which have no `predict_proba`,
+  are wrapped in a sigmoid `CalibratedClassifierCV` (cv=3). The predictor table is chosen by `classification`,
+  and its XGB classifier is `AnyLabelXGBClassifier`, which accepts any label coding.
 - `assemble_steps(pipeline_steps, scale_cols, classification)`
   ([ea.py:181](Source/CASH/ea.py#L181)) — turn resolved `(node, component, kwargs)` triples into
   `(name, estimator)` steps, **dropping any `passthrough` node** (no identity step inserted), and
@@ -96,7 +99,8 @@ runnable scikit-learn `Pipeline`:
 `cv_pipeline_classification` ([ea.py:227](Source/CASH/ea.py#L227)) and `cv_pipeline_regression`
 ([ea.py:288](Source/CASH/ea.py#L288)) are the `@ray.remote` per-fold tasks. Each: `assemble_steps`
 → `Pipeline(steps)` → `fit` on the fold's (already preprocessed) training partition → score
-(ROC-AUC via `predict_proba`, or R² via `predict`). Both return `(id, train, val, status)` with
+(ROC-AUC or negative log loss via `predict_proba` and `classification_score`, or R² via `predict`). Both return
+`(id, train, val, status)` with
 `status = -1.0` on any exception. A CASH pipeline can *legitimately* fail on a fold (e.g. a
 `VarianceThreshold` that removes every feature); that fold returns `0.0/0.0` and flags the
 individual, and any fold failure penalizes the whole pipeline completely.
@@ -173,7 +177,7 @@ initial population and after every generation (see [per-generation checkpoints](
 3. **Dispatch** — pick `cv_pipeline_classification`/`_regression` by task, launch one task **per
    fold** per pending candidate over `get_cv_splits()`, passing `pipeline_steps` and `scale_cols`.
 4. **Collect + finalize** — mean fold scores per pipeline; any errored fold forces the complete
-   penalty (`0.0` for AUC, `-inf` for R²). Write via the write-once setters, set `eval_error`.
+   penalty (`0.0` for ROC-AUC, `-inf` for log loss and R²). Write via the write-once setters, set `eval_error`.
 5. Fill in-batch duplicates; `hard_eval_count += len(pending)`.
 
 ### Offspring construction — structural + parametric
@@ -263,6 +267,30 @@ preprocessor is not counted. `best_results.json` additionally records the winnin
 `save_results` ([ea.py:1402](Source/CASH/ea.py#L1402)) writes `best_results.json` and `archive.json`,
 plus `checkpoints.csv` and `checkpoint_runtime_minutes.txt` when checkpoints exist.
 
+### Classification objective
+
+`objective` ([ea.py](Source/CASH/ea.py), `OBJECTIVES`) is `"roc_auc"` (default) or `"log_loss"`. `classification_score`
+returns ROC-AUC, or the negative log loss so that higher is better for both. Selection, best tracking, dedup and the
+TPE then need no change. Log loss is always computed with `labels`, so a fold missing a rare class does not raise.
+`load_data_pd` also computes the class-prior log loss on the train set, the test set and the CV folds (each uses the
+training rows of its own split). They are the baselines of the log-loss skill score, and they are written to
+`best_results.json` with `objective`.
+
+### Regression objective
+
+For `classification=False`, `objective` ([ea.py](Source/CASH/ea.py), `REGRESSION_OBJECTIVES`) is `"rmse"` or `"r2"`.
+There is no default: the classification default `"roc_auc"` is rejected for regression. `regression_score` returns the
+negative RMSE (`"rmse"`) or R² (`"r2"`), so higher is better for both, and errored pipelines get −inf. The refit model
+is scored with both metrics: `best_results.json` and the checkpoints record train/test RMSE and R², and three
+mean-predictor RMSE baselines (train, test, and the mean over the CV folds, each predicting its training mean).
+
+### Shared split files
+
+`load_data_pd(..., split_file=...)` reads the train/test rows and the CV folds from a `.npz` written by
+`Experiments/OpenML-CASH/Classification/TPEC/make_splits.py` instead of building them. The file is checked against the data (row count,
+`n_folds`, `train_p`, SHA-256 of the target column). `best_results.json` records `split_file` and `split_sha256`
+(null without a split file).
+
 ### Per-generation test checkpoints
 
 With `checkpoint_every_generation` on (the default), `BaseEA._checkpoint`
@@ -276,12 +304,17 @@ population and after every generation, and writes one row to `checkpoints.csv`. 
 | `hard_evaluations` | distinct pipelines evaluated so far |
 | `best_id`, `best_eval` | archive id of the best entry, and `best_id + 1` (as in `best_results.json`) |
 | `best_generation` | generation that produced the best entry |
-| `train_performance`, `validation_performance`, `test_performance` | the best's train AUC (refit on the full training set), its CV validation score, and its test AUC |
+| `train_performance`, `validation_performance`, `test_performance` | the best's train score (refit on the full training set), its CV validation score, and its test score, all under the objective (ROC-AUC, or negative log loss) |
 | `complexity` | `calculate_model_complexity` of the refit pipeline |
 | `refit` | True if the pipeline was refit at this checkpoint |
 | `refit_error` | empty unless the refit failed |
 | `search_minutes` | search time so far, **excluding** checkpoint time |
 | `tpe_ready` | whether the TPE was fitted this generation (CASH only; False at generation −1) |
+| `train_roc_auc`, `test_roc_auc` | the refit best's ROC-AUC on train and test, whatever the objective (NaN for regression or a failed refit) |
+| `train_log_loss`, `test_log_loss` | the refit best's log loss on train and test, positive, whatever the objective (NaN as above) |
+| `train_prior_log_loss`, `test_prior_log_loss`, `validation_prior_log_loss` | class-prior baselines: log loss of predicting the training class frequencies (constant for the run; NaN for regression) |
+| `train_rmse`, `test_rmse`, `train_r2`, `test_r2` | regression only (in place of the ROC-AUC and log-loss columns, after `tpe_ready`): the refit best's RMSE (positive) and R² on train and test (NaN for classification or a failed refit) |
+| `train_prior_rmse`, `test_prior_rmse`, `validation_prior_rmse` | regression only: mean-predictor RMSE baselines (constant for the run; NaN for classification) |
 
 Rules:
 
@@ -304,7 +337,7 @@ Rules:
 - **Final result.** With checkpoints on, `best_result` is read from the last row, which holds the same
   best entry. `best_results.json` therefore has the same content as before.
 - A checkpoint is skipped (no row is written) until some pipeline has a finite validation score. This
-  only happens for regression, when every initial individual errors (R² = −inf).
+  only happens for regression, when every initial individual errors (validation score = −inf).
 
 ---
 

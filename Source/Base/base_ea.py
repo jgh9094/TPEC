@@ -5,7 +5,10 @@
 #
 ##########################################################################################
 
+import contextlib
 import csv
+import hashlib
+import io
 import os
 import time
 import numpy as np
@@ -29,11 +32,39 @@ CHECKPOINT_COLUMNS = [
 ]
 
 
+def write_text_atomic(path: str, text: str) -> None:
+    """
+    Write ``text`` to ``path`` so that a kill during the write cannot leave a broken file.
+
+    The text goes to ``<path>.tmp`` in the same folder, which is then renamed over ``path``
+    (``os.replace`` is atomic within one filesystem). On failure the temporary file is removed
+    and the OSError is raised. Newlines are written as given (``newline=""``), so the bytes match
+    what ``csv`` produces.
+
+    Args:
+        path (str): The final file path.
+        text (str): The complete file contents.
+    """
+    tmp_path = path + ".tmp"
+    try:
+        with open(tmp_path, "w", newline="") as f:
+            f.write(text)
+        os.replace(tmp_path, path)
+    except OSError:
+        with contextlib.suppress(OSError):
+            os.remove(tmp_path)
+        raise
+
+
 @typechecked
 class BaseEA(ABC):
     """
     Abstract base class for evolutionary algorithm optimization.
     Provides common functionality for data loading, population management, and evaluation.
+
+    When ``set_checkpoint_dir`` has been called, the checkpoint files are written into that folder as
+    the run goes (after every checkpoint row), not only at the end, so a run that is killed keeps every
+    checkpoint it reached. Without it nothing is written during the run.
     """
 
     def __init__(self,
@@ -105,10 +136,16 @@ class BaseEA(ABC):
         # number of cross-validation folds; unset until load_data_pd assigns it (defaults to 5
         # there). Kept None here so load_data_pd can assert it has not already been set.
         self.n_folds: Optional[int] = None
+        # shared split file the train/test rows and CV folds were loaded from (see load_data_pd); None when
+        # the split was built here. ``split_sha256`` is the SHA-256 of that file's bytes.
+        self.split_file: Optional[str] = None
+        self.split_sha256: Optional[str] = None
 
         # per-generation test checkpoints (see _checkpoint). Reporting only: the search never reads them.
         self.checkpoint_every_generation = checkpoint_every_generation
         self.checkpoints: List[Dict[str, Any]] = []
+        # folder the checkpoint files are written into as the run goes; None until set_checkpoint_dir
+        self.checkpoint_dir: Optional[str] = None
         # wall-clock minutes spent inside checkpoints; excluded from total_time_minutes
         self.checkpoint_minutes = 0.0
         # when evolve() started, so search_minutes can be measured net of checkpoint time
@@ -125,7 +162,8 @@ class BaseEA(ABC):
                      train_p: float,
                      one_hot_cols: Optional[List[str]] = None,
                      scalar_cols: Optional[List[str]] = None,
-                     n_folds: int = 5) -> None:
+                     n_folds: int = 5,
+                     split_file: Optional[str] = None) -> None:
         """
         Loads a dataset from an in-memory pandas DataFrame and applies preprocessing.
 
@@ -143,6 +181,11 @@ class BaseEA(ABC):
             scalar_cols (Optional[List[str]]): Feature columns to scale via StandardScaler.
             n_folds (int): Number of cross-validation folds to build over the training set
                 (StratifiedKFold for classification, KFold for regression). Defaults to 5.
+            split_file (Optional[str]): A ``.npz`` split file from Experiments/OpenML-CASH/make_splits.py.
+                When given, the train/test rows and the CV folds are read from it instead of being built
+                here, so every method that loads the file uses the same partition. The file must match this
+                data (row count, ``n_folds``, ``train_p`` and a SHA-256 of the target column), otherwise an
+                AssertionError names the mismatch. None (default) builds the split as before.
         """
         # normalize the column lists so empty/None are treated the same
         one_hot_cols = list(one_hot_cols) if one_hot_cols else []
@@ -192,27 +235,77 @@ class BaseEA(ABC):
                   f"(min={y_numeric.min():.4g}, max={y_numeric.max():.4g}). "
                   f"NOTE: the target is used as-is -- pre-scale/transform it if your model needs it.")
 
-        # Generate an initial train-test split (train_p is the proportion used for training).
-        # Classification stratifies on the class labels; regression cannot stratify a continuous
-        # target, so it uses a plain shuffled split.
+        if split_file is not None:
+            self._load_split_file(split_file, X, y, train_p, n_folds)
+        else:
+            self._build_split(X, y, train_p)
+
+        # prepare CV fold data
+        self._prepare_cv_folds()
+
+        return
+
+    def _build_split(self, X: pd.DataFrame, y: np.ndarray, train_p: float) -> None:
+        """
+        Build the train/test split and the CV folds in memory (the default path).
+
+        Generate an initial train-test split (train_p is the proportion used for training).
+        Classification stratifies on the class labels; regression cannot stratify a continuous
+        target, so it uses a plain shuffled split. Then an ``n_folds``-fold CV split over the
+        training set (indices per fold): StratifiedKFold for classification (balanced class
+        proportions per fold); plain KFold for regression.
+        """
         stratify = y if self.classification else None
         self.X_train, self.X_test, self.y_train, self.y_test = skl.model_selection.train_test_split(
             X, y, train_size=train_p, random_state=self.seed, shuffle=True, stratify=stratify
         )
 
-        # Generate an ``n_folds``-fold CV split over the training set (indices per fold).
-        # StratifiedKFold for classification (balanced class proportions per fold); plain KFold
-        # for regression.
         if self.classification:
             splitter = skl.model_selection.StratifiedKFold(n_splits=self.n_folds, shuffle=True, random_state=self.seed)
         else:
             splitter = skl.model_selection.KFold(n_splits=self.n_folds, shuffle=True, random_state=self.seed)
         self.cv_splits = list(splitter.split(self.X_train, self.y_train))
 
-        # prepare CV fold data
-        self._prepare_cv_folds()
+    def _load_split_file(self, split_file: str, X: pd.DataFrame, y: np.ndarray, train_p: float, n_folds: int) -> None:
+        """
+        Load the train/test rows and the CV folds from a split file written by make_splits.py.
 
-        return
+        The file is checked against this run's data first: same number of rows, same ``n_folds``, same
+        ``train_p``, and the same SHA-256 of the target column. Each check names the file in its message.
+        The rows are kept as positions into the CSV, so X_train/X_test keep their original index, as
+        ``train_test_split`` leaves them. ``cv_splits`` then has the same form as ``StratifiedKFold.split``.
+
+        Args:
+            split_file (str): Path of the ``.npz`` split file.
+            X (pd.DataFrame): The feature DataFrame (target dropped), in CSV row order.
+            y (np.ndarray): The target values, in CSV row order.
+            train_p (float): The training proportion this run uses.
+            n_folds (int): The number of CV folds this run uses.
+        """
+        with open(split_file, "rb") as f:
+            raw = f.read()
+        split = np.load(io.BytesIO(raw))
+        n_rows = int(split["n_rows"])
+        assert n_rows == len(self.data_set), \
+            f"split file {split_file} was made for {n_rows} rows; this data has {len(self.data_set)}"
+        assert int(split["n_folds"]) == n_folds, \
+            f"split file {split_file} was made with n_folds={int(split['n_folds'])}; this run uses {n_folds}"
+        assert abs(float(split["train_p"]) - train_p) < 1e-9, \
+            f"split file {split_file} was made with train_p={float(split['train_p'])}; this run uses {train_p}"
+        label_hash = hashlib.sha256("\n".join(map(str, y)).encode()).hexdigest()
+        assert str(split["y_sha256"]) == label_hash, \
+            f"split file {split_file} was made from different labels (y_sha256 mismatch)"
+
+        train_idx = np.asarray(split["train_idx"], dtype=np.int64)
+        test_idx = np.asarray(split["test_idx"], dtype=np.int64)
+        fold = np.asarray(split["fold"])
+        assert len(fold) == len(train_idx), f"split file {split_file}: fold and train_idx lengths differ"
+
+        self.X_train, self.X_test = X.iloc[train_idx], X.iloc[test_idx]
+        self.y_train, self.y_test = y[train_idx], y[test_idx]
+        self.cv_splits = [(np.flatnonzero(fold != k), np.flatnonzero(fold == k)) for k in range(n_folds)]
+        self.split_file = split_file
+        self.split_sha256 = hashlib.sha256(raw).hexdigest()
 
     def _prepare_cv_folds(self) -> None:
         """
@@ -403,12 +496,28 @@ class BaseEA(ABC):
         """
         return {}
 
+    def set_checkpoint_dir(self, path: str) -> None:
+        """
+        Write the checkpoint files into ``path`` as the run goes, so a run that is killed keeps the rows it
+        reached. Creates ``path``. Must be called before ``evolve``. Reporting only: the search does not read
+        the folder, and no random draw depends on it.
+
+        Args:
+            path (str): Folder for ``checkpoints.csv`` (and ``checkpoint_runtime_minutes.txt``) during the run.
+        """
+        assert self._search_clock_start is None, "set_checkpoint_dir must be called before evolve()."
+        os.makedirs(path, exist_ok=True)
+        self.checkpoint_dir = path
+
     def _checkpoint(self, generation: int) -> None:
         """
         Record the best-so-far model's train, validation and test performance as one checkpoint row.
 
         Why: a single run then yields every smaller evaluation budget. Each row is the search state at
         the end of ``generation`` (-1 = initial population), so a shorter run is a prefix of a longer one.
+
+        When ``checkpoint_dir`` is set, the checkpoint files are rewritten after the row is appended (atomically,
+        see ``_write_checkpoint_files``). A write failure (disk full, permissions) is printed and the run goes on.
 
         Test scores are REPORTING ONLY. Nothing inside the search may read ``self.checkpoints`` or the
         cached scores below. The search reads the archive and the TPE, never test data.
@@ -471,6 +580,15 @@ class BaseEA(ABC):
         row.update(self._checkpoint_extra_fields(generation))
         self.checkpoints.append(row)
 
+        # write the files before this checkpoint's time is added, so the write is charged to checkpoints. The
+        # checkpoint_runtime_minutes.txt written here therefore lags by this one write (it is rewritten at the
+        # next checkpoint and at the end of the run, by save_checkpoints).
+        if self.checkpoint_dir is not None:
+            try:
+                self._write_checkpoint_files(self.checkpoint_dir)
+            except OSError as exc:  # a failed report write must not end the search; save_results writes again
+                print(f"WARNING: could not write checkpoint files at generation {generation}: {exc}", flush=True)
+
         # charge this checkpoint's own time to checkpoint_minutes, so total runtime excludes it
         self.checkpoint_minutes += (time.time() - checkpoint_start) / 60
 
@@ -493,10 +611,25 @@ class BaseEA(ABC):
             return None
         return float(last["train_performance"]), float(last["test_performance"]), int(last["complexity"])
 
+    def _write_checkpoint_files(self, save_dir: str) -> None:
+        """
+        Write ``checkpoints.csv`` (one row per checkpoint, columns in ``checkpoint_columns()`` order) and
+        ``checkpoint_runtime_minutes.txt`` into ``save_dir``, each atomically (see ``write_text_atomic``).
+
+        Args:
+            save_dir (str): Existing folder to write the two files into.
+        """
+        buffer = io.StringIO()
+        writer = csv.DictWriter(buffer, fieldnames=self.checkpoint_columns())
+        writer.writeheader()
+        writer.writerows(self.checkpoints)
+        write_text_atomic(os.path.join(save_dir, "checkpoints.csv"), buffer.getvalue())
+        write_text_atomic(os.path.join(save_dir, "checkpoint_runtime_minutes.txt"), f"{self.checkpoint_minutes}")
+
     def save_checkpoints(self, save_dir: str) -> None:
         """
-        Write ``checkpoints.csv`` (one row per checkpoint, columns in ``checkpoint_columns()`` order)
-        and ``checkpoint_runtime_minutes.txt``. Writes nothing if no checkpoint was recorded.
+        Write ``checkpoints.csv`` and ``checkpoint_runtime_minutes.txt`` (see ``_write_checkpoint_files``).
+        Writes nothing if no checkpoint was recorded.
 
         Args:
             save_dir (str): Directory to write the files into.
@@ -505,17 +638,9 @@ class BaseEA(ABC):
             return
 
         os.makedirs(save_dir, exist_ok=True)
-        columns = self.checkpoint_columns()
+        self._write_checkpoint_files(save_dir)
         csv_path = os.path.join(save_dir, "checkpoints.csv")
-        with open(csv_path, "w", newline="") as f:
-            writer = csv.DictWriter(f, fieldnames=columns)
-            writer.writeheader()
-            writer.writerows(self.checkpoints)
         print(f"Checkpoints ({len(self.checkpoints)} rows) saved to: {csv_path}", flush=True)
-
-        runtime_path = os.path.join(save_dir, "checkpoint_runtime_minutes.txt")
-        with open(runtime_path, "w") as f:
-            f.write(f"{self.checkpoint_minutes}")
 
         return
 

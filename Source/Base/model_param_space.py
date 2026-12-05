@@ -8,7 +8,7 @@ from typing import Tuple, Dict, List, TypedDict, Any, Literal, Union, Optional
 # Defining custom type alias
 # Value must be exactly one of the specified literals
 class IntParam(TypedDict):
-    bounds: Tuple[int, int]
+    bounds: Tuple[int, int]  # inclusive (low, high): every sampling and mutation path can return both ends
     type: Literal["int"]
 
 class FloatParam(TypedDict):
@@ -75,7 +75,7 @@ class ModelParams(ABC):
         rand_genotype = {}
         for param_name, spec in self.param_space.items():
             if spec["type"] == "int":
-                rand_genotype[param_name] = int(rng.integers(*spec["bounds"]))
+                rand_genotype[param_name] = self.sample_int_parameter(spec, rng)
             elif spec["type"] == "float":
                 rand_genotype[param_name] = self.sample_float_parameter(spec, rng)
             elif spec["type"] == "cat":
@@ -126,6 +126,16 @@ class ModelParams(ABC):
             return max
         else:
             return value
+
+    def sample_int_parameter(self, spec: IntParam, rng: np.random.Generator) -> int:
+        """
+        Draws an integer uniformly from ``spec['bounds']``, both ends included.
+
+        The bounds are inclusive everywhere: ``shift_int_parameter`` clips to ``[low, high]``, so random sampling
+        and random mutation include ``high`` as well (``endpoint=True``). Before 2026-12-04 they excluded it.
+        """
+        low, high = spec["bounds"]
+        return int(rng.integers(low, high, endpoint=True))
 
     def sample_float_parameter(self, spec: FloatParam, rng: np.random.Generator) -> float:
         """
@@ -190,7 +200,7 @@ class ModelParams(ABC):
         for name, spec in self.param_space.items():
             if rng.uniform() < mut_rate:
                 if spec["type"] == "int":
-                    model_params[name] = int(rng.integers(*spec["bounds"]))
+                    model_params[name] = self.sample_int_parameter(spec, rng)
                 elif spec["type"] == "float":
                     model_params[name] = self.sample_float_parameter(spec, rng)
                 elif spec["type"] == "cat":

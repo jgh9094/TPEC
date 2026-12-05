@@ -28,6 +28,7 @@ import copy as cp
 import os
 import time
 import json
+from datetime import datetime
 import pandas as pd
 import ray
 
@@ -35,10 +36,10 @@ from typeguard import typechecked
 from typing import Any, Dict, List, Optional, Tuple
 
 from sklearn.pipeline import Pipeline
-from sklearn.metrics import roc_auc_score, r2_score
+from sklearn.metrics import roc_auc_score, r2_score, log_loss, root_mean_squared_error
 from sklearn.preprocessing import (
     MinMaxScaler, RobustScaler, StandardScaler, MaxAbsScaler, Normalizer,
-    KBinsDiscretizer, Binarizer, PolynomialFeatures, QuantileTransformer, PowerTransformer,
+    KBinsDiscretizer, Binarizer, QuantileTransformer, PowerTransformer,
 )
 from sklearn.preprocessing import OneHotEncoder
 from sklearn.compose import ColumnTransformer
@@ -48,12 +49,27 @@ from sklearn.kernel_approximation import Nystroem, RBFSampler
 from sklearn.feature_selection import SelectFwe, SelectPercentile, VarianceThreshold
 from sklearn.ensemble import RandomForestClassifier, ExtraTreesClassifier, GradientBoostingClassifier
 from sklearn.ensemble import RandomForestRegressor, ExtraTreesRegressor, GradientBoostingRegressor
-from sklearn.svm import SVC, SVR
+from sklearn.svm import SVC, SVR, LinearSVR
 from sklearn.neighbors import KNeighborsClassifier, KNeighborsRegressor
 from sklearn.neural_network import MLPClassifier, MLPRegressor
+from sklearn.calibration import CalibratedClassifierCV
+from sklearn.discriminant_analysis import LinearDiscriminantAnalysis, QuadraticDiscriminantAnalysis
+from sklearn.gaussian_process import GaussianProcessClassifier, GaussianProcessRegressor
+from sklearn.linear_model import (
+    LogisticRegression, PassiveAggressiveClassifier, SGDClassifier,
+    SGDRegressor, Ridge, Lasso, ElasticNet, Lars, LassoLars, BayesianRidge, ARDRegression, TheilSenRegressor,
+)
+from sklearn.naive_bayes import BernoulliNB, GaussianNB, MultinomialNB
+from sklearn.svm import LinearSVC
+from sklearn.tree import DecisionTreeClassifier, DecisionTreeRegressor
+from sklearn.ensemble import (
+    AdaBoostClassifier, BaggingClassifier, HistGradientBoostingClassifier,
+    AdaBoostRegressor, BaggingRegressor, HistGradientBoostingRegressor,
+)
+from lightgbm import LGBMClassifier, LGBMRegressor
 from xgboost import XGBRegressor
 
-from Source.Base.base_ea import BaseEA
+from Source.Base.base_ea import BaseEA, write_text_atomic
 from Source.Base.individual import Individual
 from Source.Base.model_param_space import DataContext
 from Source.CASH.individual import CASHIndividual
@@ -69,7 +85,7 @@ from Source.ML.scaler import SCALERS
 from Source.ML.transformer import TRANSFORMERS
 from Source.ML.selector import SELECTORS
 from Source.ML.classifiers import CLASSIFIERS, AnyLabelXGBClassifier
-from Source.ML.regressor import REGRESSORS
+from Source.ML.regressor import REGRESSORS, FractionalLars, FractionalOMP
 from Source.ML.complexity import calculate_model_complexity
 
 # Component available at a node when its step is skipped. Represented as a literal string
@@ -100,7 +116,6 @@ PREPROCESSING_CLASSES = {
     # feature engineering
     "KBinsDiscretizer": KBinsDiscretizer,
     "Binarizer": Binarizer,
-    "PolynomialFeatures": PolynomialFeatures,
     "PCA": PCA,
     "FastICA": FastICA,
     "FeatureAgglomeration": FeatureAgglomeration,
@@ -116,8 +131,9 @@ PREPROCESSING_CLASSES = {
 
 # Predictor-node component -> scikit-learn estimator, one table per task type. The preprocessing
 # components are shared; only the predictor family differs (classifiers vs. regressors). Note the
-# kernel-SVM identifier differs by task -- "KSVC" (classification) vs. "SVR" (regression) -- which
-# is why the two share no predictor keys beyond the tree/boosting/KNN/MLP families.
+# kernel-SVM identifier differs by task -- "KSVC" (classification) vs. "SVR" (regression) -- and the linear
+# models differ too (the regression ids are RIDGE, LASSO, ...), so the two tables share the tree, boosting, KNN,
+# MLP, SGD, bagging and decision-tree identifiers only.
 COMPONENT_CLASSES = {
     **PREPROCESSING_CLASSES,
     "RF": RandomForestClassifier,
@@ -127,6 +143,21 @@ COMPONENT_CLASSES = {
     "KNN": KNeighborsClassifier,
     "MLP": MLPClassifier,
     "XGB": AnyLabelXGBClassifier,
+    "LR": LogisticRegression,
+    "BAG": BaggingClassifier,
+    "DT": DecisionTreeClassifier,
+    "LSVC": LinearSVC,
+    "SGD": SGDClassifier,
+    "GNB": GaussianNB,
+    "BNB": BernoulliNB,
+    "MNB": MultinomialNB,
+    "ADA": AdaBoostClassifier,
+    "QDA": QuadraticDiscriminantAnalysis,
+    "PA": PassiveAggressiveClassifier,
+    "LDA": LinearDiscriminantAnalysis,
+    "HGB": HistGradientBoostingClassifier,
+    "LGBM": LGBMClassifier,
+    "GPC": GaussianProcessClassifier,
 }
 COMPONENT_CLASSES_REGRESSION = {
     **PREPROCESSING_CLASSES,
@@ -137,7 +168,29 @@ COMPONENT_CLASSES_REGRESSION = {
     "KNN": KNeighborsRegressor,
     "MLP": MLPRegressor,
     "XGB": XGBRegressor,
+    "SGD": SGDRegressor,
+    "BAG": BaggingRegressor,
+    "DT": DecisionTreeRegressor,
+    "LSVR": LinearSVR,
+    "ADA": AdaBoostRegressor,
+    "HGB": HistGradientBoostingRegressor,
+    "LGBM": LGBMRegressor,
+    "GPR": GaussianProcessRegressor,
+    "RIDGE": Ridge,
+    "LASSO": Lasso,
+    "EN": ElasticNet,
+    "LARS": FractionalLars,
+    "LLARS": LassoLars,
+    "OMP": FractionalOMP,
+    "BR": BayesianRidge,
+    "ARD": ARDRegression,
+    "TS": TheilSenRegressor,
 }
+
+# Predictors that take an n_jobs argument and would otherwise use every core of the node. Each fold is already
+# one Ray task, so each of these runs single-threaded. SGDRegressor has no n_jobs, so the regression set leaves it out.
+SINGLE_JOB_CLASSIFIERS = ("XGB", "BAG", "LR", "SGD", "LGBM")
+SINGLE_JOB_REGRESSORS = ("XGB", "BAG", "LGBM", "TS")
 
 
 def build_estimator(component_name: str, eval_kwargs: Dict[str, Any], classification: bool):
@@ -149,14 +202,19 @@ def build_estimator(component_name: str, eval_kwargs: Dict[str, Any], classifica
     shared preprocessing components resolve identically in either table. A few components need
     light post-processing that their ``eval_parameters`` leaves for the construction site
     (mirroring how Source/HPO/cv_evaluation.py builds the HPO estimators):
-      * ``MLP`` -- the per-layer genes ``layer_1..layer_5`` are recombined into the single
-        ``hidden_layer_sizes`` tuple scikit-learn expects (MLPClassifier or MLPRegressor).
+      * ``MLP`` -- ``eval_parameters`` already returns ``hidden_layer_sizes`` (the first ``n_hidden_layers``
+        widths), so it is built like any other component (MLPClassifier or MLPRegressor).
       * ``KSVC`` -- ``probability=True`` is required so the classification pipeline predictor can
         expose ``predict_proba`` for ROC-AUC scoring.
       * ``SVR`` -- the regression kernel-SVM predictor, built directly from its kwargs.
       * ``XGB`` -- ``n_jobs=1``, since each candidate fold is one Ray task; xgboost would otherwise
         use every core on the node. The classifier also accepts any label coding (see
         AnyLabelXGBClassifier).
+      * ``BAG``, ``LR``, ``SGD``, ``LGBM`` (classification) and ``BAG``, ``LGBM``, ``TS`` (regression) -- ``n_jobs=1``
+        for the same reason as ``XGB``: each fold is already one Ray task, and these estimators would otherwise fan
+        out over every core on the node. The sets are in SINGLE_JOB_CLASSIFIERS and SINGLE_JOB_REGRESSORS.
+      * ``LSVC``, ``PA`` -- wrapped in a sigmoid ``CalibratedClassifierCV`` (3-fold), because neither
+        exposes ``predict_proba`` and ROC-AUC scoring needs probabilities.
 
     Args:
         component_name (str): The component identifier (its ModelParams.get_model_type()).
@@ -168,18 +226,18 @@ def build_estimator(component_name: str, eval_kwargs: Dict[str, Any], classifica
         A ready-to-fit scikit-learn estimator instance.
     """
     kwargs = dict(eval_kwargs)
-    if component_name == "MLP":
-        layers = tuple(kwargs.pop(f"layer_{i}") for i in range(1, 6))
-        mlp_cls = MLPClassifier if classification else MLPRegressor
-        return mlp_cls(hidden_layer_sizes=layers, **kwargs)
-    if component_name == "XGB":
+    single_job = SINGLE_JOB_CLASSIFIERS if classification else SINGLE_JOB_REGRESSORS
+    if component_name in single_job:
         kwargs["n_jobs"] = 1
     if component_name == "KSVC":
         return SVC(**kwargs, probability=True)
     if component_name == "SVR":
         return SVR(**kwargs)
     table = COMPONENT_CLASSES if classification else COMPONENT_CLASSES_REGRESSION
-    return table[component_name](**kwargs)
+    estimator = table[component_name](**kwargs)
+    if component_name in ("LSVC", "PA"):
+        return CalibratedClassifierCV(estimator, method="sigmoid", cv=3)
+    return estimator
 
 
 # Node whose evolved scaler must respect the numeric/categorical split (School-B scaling).
@@ -235,6 +293,64 @@ def assemble_steps(
     return steps
 
 
+# Classification objectives the EA can maximize. "roc_auc" is the original behaviour (the default).
+# "log_loss" maximizes the NEGATIVE mean log loss, so higher is better for both.
+OBJECTIVES = ("roc_auc", "log_loss")
+# Regression objectives. "rmse" maximizes the NEGATIVE RMSE (AMLB's regression metric); "r2" maximizes R^2
+# (the original regression behaviour). Both are maximized, so higher is better.
+REGRESSION_OBJECTIVES = ("rmse", "r2")
+
+
+def classification_score(y_true, proba, objective: str, binary_class: bool, labels) -> float:
+    """
+    The maximized classification score for one set of predicted probabilities.
+
+    ``roc_auc``: ROC-AUC (positive-class column for binary; one-vs-one over ``labels`` for multi-class).
+    ``log_loss``: the NEGATIVE log loss, so higher is better.
+
+    Log loss is always computed with ``labels`` so that a fold missing a rare class does not change the
+    column count; the full ``predict_proba`` matrix is passed (both columns for binary).
+
+    Args:
+        y_true: The true labels of the scored rows.
+        proba: The predicted class probabilities, columns ordered as ``labels``.
+        objective (str): One of OBJECTIVES.
+        binary_class (bool): Whether the task has exactly two classes.
+        labels: All possible class labels.
+
+    Returns:
+        float: The score (higher is better).
+    """
+    if objective == "roc_auc":
+        if binary_class:
+            return float(roc_auc_score(y_true, proba[:, 1]))
+        return float(roc_auc_score(y_true, proba, multi_class="ovo", labels=labels))
+    if objective == "log_loss":
+        return -float(log_loss(y_true, proba, labels=labels))
+    raise ValueError(f"unknown objective {objective!r}")
+
+
+def regression_score(y_true, y_pred, objective: str) -> float:
+    """
+    The maximized regression score for one set of predictions (higher is better).
+
+    ``r2``: R^2 (sklearn ``r2_score``). ``rmse``: the NEGATIVE root mean squared error.
+
+    Args:
+        y_true: The true target values of the scored rows.
+        y_pred: The predicted values, aligned with ``y_true``.
+        objective (str): One of REGRESSION_OBJECTIVES.
+
+    Returns:
+        float: The score (higher is better).
+    """
+    if objective == "r2":
+        return float(r2_score(y_true, y_pred))
+    if objective == "rmse":
+        return -float(root_mean_squared_error(y_true, y_pred))
+    raise ValueError(f"unknown regression objective {objective!r}")
+
+
 @ray.remote
 def cv_pipeline_classification(
     X_train: np.ndarray,
@@ -246,10 +362,11 @@ def cv_pipeline_classification(
     id: int,
     binary_class: bool,
     labels: np.ndarray,
+    objective: str = "roc_auc",
 ) -> Tuple[int, float, float, float]:
     """
     Build a scikit-learn Pipeline from a candidate's resolved genotype and evaluate one CV fold
-    for a CLASSIFICATION task (scored by ROC-AUC).
+    for a CLASSIFICATION task (scored by ``objective``: ROC-AUC, or negative log loss).
 
     ``pipeline_steps`` is the candidate processed into an ordered list of
     ``(node_name, component_name, eval_kwargs)`` -- one entry per pipeline node, in execution
@@ -270,10 +387,12 @@ def cv_pipeline_classification(
         id: Identifier of the candidate this fold belongs to (echoed back for accumulation).
         binary_class: True for binary classification (ROC-AUC on the positive column),
             False for multi-class (one-vs-one ROC-AUC over ``labels``).
-        labels: All possible class labels (used for the multi-class ROC-AUC).
+        labels: All possible class labels (used for the multi-class ROC-AUC and for log loss).
+        objective (str): The score to compute on each split: "roc_auc" (default) or "log_loss"
+            (negative mean log loss). See ``classification_score``.
 
     Returns:
-        Tuple[int, float, float, float]: (id, training_auc, validation_auc, status) where
+        Tuple[int, float, float, float]: (id, training_score, validation_score, status) where
         status is 1.0 on success and -1.0 if pipeline construction/fit/scoring raised.
     """
     try:
@@ -283,12 +402,10 @@ def cv_pipeline_classification(
         model = Pipeline(steps)
         model.fit(X_train, y_train)
 
-        if binary_class:
-            train_acc = float(roc_auc_score(y_train, model.predict_proba(X_train)[:, 1]))
-            val_acc = float(roc_auc_score(y_validate, model.predict_proba(X_validate)[:, 1]))
-        else:
-            train_acc = float(roc_auc_score(y_train, model.predict_proba(X_train), multi_class='ovo', labels=labels))
-            val_acc = float(roc_auc_score(y_validate, model.predict_proba(X_validate), multi_class='ovo', labels=labels))
+        train_proba = model.predict_proba(X_train)
+        val_proba = model.predict_proba(X_validate)
+        train_acc = classification_score(y_train, train_proba, objective, binary_class, labels)
+        val_acc = classification_score(y_validate, val_proba, objective, binary_class, labels)
         return id, train_acc, val_acc, 1.0
 
     except Exception as e:
@@ -307,15 +424,16 @@ def cv_pipeline_regression(
     id: int,
     binary_class: Optional[bool] = None,
     labels: Optional[np.ndarray] = None,
+    objective: str = "rmse",
 ) -> Tuple[int, float, float, float]:
     """
     Build a scikit-learn Pipeline from a candidate's resolved genotype and evaluate one CV fold
-    for a REGRESSION task (scored by R^2).
+    for a REGRESSION task (scored by ``objective``: negative RMSE, or R^2).
 
     Structurally identical to ``cv_pipeline_classification`` -- the same ``assemble_steps`` builds
     the pipeline (omitting passthrough nodes) -- but the assembled pipeline ends in a regressor and
-    is scored with ``model.predict`` + ``r2_score`` instead of ``predict_proba`` + ROC-AUC. The
-    target is used as-is: pre-scale/transform ``y`` upstream if the chosen predictor needs it.
+    is scored with ``model.predict`` + ``regression_score`` instead of ``predict_proba`` + ROC-AUC or
+    log loss. The target is used as-is: pre-scale/transform ``y`` upstream if the chosen predictor needs it.
 
     ``binary_class`` and ``labels`` are accepted only so the Ray call site can stay uniform with the
     classification task; they are unused here.
@@ -329,9 +447,11 @@ def cv_pipeline_regression(
         id: Identifier of the candidate this fold belongs to (echoed back for accumulation).
         binary_class: Ignored (present for a uniform call site with the classification task).
         labels: Ignored (present for a uniform call site with the classification task).
+        objective (str): The score to compute on each split: "rmse" (default, negative RMSE) or
+            "r2". See ``regression_score``.
 
     Returns:
-        Tuple[int, float, float, float]: (id, training_r2, validation_r2, status) where
+        Tuple[int, float, float, float]: (id, training_score, validation_score, status) where
         status is 1.0 on success and -1.0 if pipeline construction/fit/scoring raised.
     """
     try:
@@ -341,18 +461,26 @@ def cv_pipeline_regression(
         model = Pipeline(steps)
         model.fit(X_train, y_train)
 
-        train_r2 = float(r2_score(y_train, model.predict(X_train)))
-        val_r2 = float(r2_score(y_validate, model.predict(X_validate)))
-        return id, train_r2, val_r2, 1.0
+        train_score = regression_score(y_train, model.predict(X_train), objective)
+        val_score = regression_score(y_validate, model.predict(X_validate), objective)
+        return id, train_score, val_score, 1.0
 
     except Exception as e:
         print(f"Error in cv_pipeline_regression: {e}")
         return id, 0.0, 0.0, -1.0
 
 
-# TPE columns CASH appends to checkpoints.csv after the shared ones (see BaseEA.checkpoint_columns).
-# They describe how the TPE was used in that generation, not the pipelines' quality.
-CASH_CHECKPOINT_COLUMNS = ["tpe_ready"]
+# Columns CASH appends to checkpoints.csv after the shared ones (see BaseEA.checkpoint_columns). ``tpe_ready``
+# describes how the TPE was used in that generation, not the pipelines' quality. The rest report the refit
+# best model under both metrics (ROC-AUC and log loss, whatever the objective) and the class-prior baselines.
+# They are NaN for regression, and for a refit that failed.
+CASH_CHECKPOINT_COLUMNS = ["tpe_ready", "train_roc_auc", "test_roc_auc", "train_log_loss", "test_log_loss",
+                           "train_prior_log_loss", "test_prior_log_loss", "validation_prior_log_loss"]
+# Regression columns: the refit RMSE and R^2 of the best model, and the mean-predictor
+# RMSE baselines (train, test, and the mean over the CV folds). Written after ``tpe_ready``; NaN for a refit
+# that failed. Classification keeps CASH_CHECKPOINT_COLUMNS.
+REGRESSION_CHECKPOINT_COLUMNS = ["train_rmse", "test_rmse", "train_r2", "test_r2",
+                                 "train_prior_rmse", "test_prior_rmse", "validation_prior_rmse"]
 
 
 @typechecked
@@ -379,11 +507,13 @@ class EA(BaseEA):
                  component_mut_prob: float = 0.1,
                  gamma: float = 0.0,
                  classification: bool = True,
+                 objective: str = "roc_auc",
                  tpe_factorize_structure: bool = True,
                  tpe_joint_weight: float = 1.0,
                  tpe_component_fallback: bool = True,
                  dedup_offspring: bool = True,
-                 checkpoint_every_generation: bool = True) -> None:
+                 checkpoint_every_generation: bool = True,
+                 dedup_by_kwargs: bool = True) -> None:
         """
         Initializes the CASH EA.
 
@@ -414,9 +544,16 @@ class EA(BaseEA):
                 randomly resampled.
             gamma (float): Fraction of history treated as "good" by TPE.
             classification (bool): Whether the pipeline optimizes a classification task (True,
-                scored by ROC-AUC) or a regression task (False, scored by R^2). Selects the
+                scored by ``objective``) or a regression task (False, scored by ``objective``). Selects the
                 predictor node's component registry (CLASSIFIERS vs. REGRESSORS) and the
                 CV/test scoring path. Defaults to True.
+            objective (str): The score the EA maximizes. For classification, one of ``OBJECTIVES``:
+                ``"roc_auc"`` (default) maximizes ROC-AUC. ``"log_loss"`` maximizes the NEGATIVE mean
+                log loss, so higher is still better and selection, the best tracking and the TPE need no
+                change. Errored pipelines get 0.0 under ROC-AUC and -inf under log loss (the worst value).
+                For regression, one of ``REGRESSION_OBJECTIVES``: ``"rmse"`` maximizes the NEGATIVE mean
+                RMSE; ``"r2"`` maximizes R^2. Errored regression pipelines get -inf. Whatever the objective,
+                the checkpoints also record the other metrics and the baselines (see load_data_pd).
             tpe_factorize_structure (bool): Forwarded to CASH_TPE ``factorize_structure`` -- add
                 per-node component log-ratios to the structure score. Defaults to True.
             tpe_joint_weight (float): Forwarded to CASH_TPE ``joint_weight`` -- weight on the
@@ -431,6 +568,12 @@ class EA(BaseEA):
                 (up to ``num_offspring`` attempts); the initial population is drawn without
                 repeats. If every attempt is a repeat, one is kept anyway and counted in
                 ``self.redundant_offspring``. Defaults to True.
+            dedup_by_kwargs (bool): Decide whether two pipelines are the same from what their components pass to
+                scikit-learn (the phenotype key of ``_genome_key``: each node's ``eval_parameters`` output with
+                ``random_state=None``) instead of from the raw genes. Genes a component does not use (an MLP width
+                beyond ``n_hidden_layers``, ``max_samples`` with ``bootstrap='False'``, and so on) then no longer make
+                a new pipeline, so a mutation that changes only such a gene is not evaluated again. Archive entries
+                keep their full genomes. False gives the old genotype key. Defaults to True.
             checkpoint_every_generation (bool): Record the best-so-far pipeline's train/validation/test
                 performance in ``checkpoints.csv`` after the initial population and after every
                 generation (see ``BaseEA._checkpoint``). Reporting only; the search never reads it.
@@ -447,13 +590,36 @@ class EA(BaseEA):
             cores=cores,
             mut_prob=mut_prob,
             crossover_prob=crossover_prob,
-            classification=classification,  # classification (ROC-AUC) or regression (R^2)
+            classification=classification,  # classification (ROC-AUC or log loss) or regression (R^2)
             checkpoint_every_generation=checkpoint_every_generation,
         )
 
         # CASH-specific validation
         assert 0.0 <= component_mut_prob <= 1.0, "Component mutation probability must be between 0 and 1."
         self.component_mut_prob = component_mut_prob
+
+        # the score the EA maximizes (see the ``objective`` argument): a classification objective from
+        # OBJECTIVES, or a regression objective from REGRESSION_OBJECTIVES
+        if classification:
+            assert objective in OBJECTIVES, f"objective must be one of {OBJECTIVES}, got {objective!r}."
+        else:
+            assert objective in REGRESSION_OBJECTIVES, \
+                f'regression takes objective "rmse" or "r2" (one of {REGRESSION_OBJECTIVES}), got {objective!r}.'
+        self.objective = objective
+        if classification and objective == "log_loss":
+            self.metric_name = "NegLogLoss"  # only used in the per-pipeline log line in evaluation
+        elif not classification:
+            self.metric_name = "NegRMSE" if objective == "rmse" else "R2"
+
+        # class-prior baselines (classification) or mean-predictor RMSE baselines (regression), and the refit
+        # metrics: set in load_data_pd and model_test_evaluation (see _checkpoint_extra_fields); None until then
+        self.train_prior_log_loss: Optional[float] = None
+        self.test_prior_log_loss: Optional[float] = None
+        self.validation_prior_log_loss: Optional[float] = None
+        self.train_prior_rmse: Optional[float] = None
+        self.test_prior_rmse: Optional[float] = None
+        self.validation_prior_rmse: Optional[float] = None
+        self._refit_metrics: Optional[Dict[str, float]] = None
 
         # per-step allow-lists of component identifiers the evolution may use (empty -> full set for
         # that step). Keyed by node name so _build_pipeline_space can filter each registry. None is
@@ -478,6 +644,8 @@ class EA(BaseEA):
         self.tpe_component_fallback = tpe_component_fallback
         # redundant-offspring filtering (see _is_novel / _tpe_or_explore)
         self.dedup_offspring = dedup_offspring
+        # pipeline identity: the phenotype key (what the components pass to scikit-learn) or the raw genotype
+        self.dedup_by_kwargs = dedup_by_kwargs
         # canonical keys of offspring already produced in the current generation (not yet archived)
         self._generation_keys: set = set()
         # offspring kept even though every attempt was a repeat (only possible with dedup on)
@@ -518,7 +686,8 @@ class EA(BaseEA):
                      train_p: float,
                      one_hot_cols: Optional[List[str]] = None,
                      scalar_cols: Optional[List[str]] = None,
-                     n_folds: int = 5) -> None:
+                     n_folds: int = 5,
+                     split_file: Optional[str] = None) -> None:
         """
         Loads data via the base class, then builds the (data-dependent) pipeline space and TPE.
 
@@ -526,13 +695,26 @@ class EA(BaseEA):
         n_classes via DataContext), so the pipeline space can only be constructed after the data
         is loaded.
 
+        For classification, also computes the class-prior log loss (the score of predicting the training
+        class frequencies) for the train and test sets and for the mean over the CV folds. These are the
+        baselines of the log-loss skill score; each uses the training data of its own
+        split, so no test or validation label reaches the baseline. For regression, the same three numbers are
+        computed for the mean-predictor RMSE (see _compute_mean_baselines).
+
         Args:
             n_folds (int): Number of cross-validation folds to build (see BaseEA.load_data_pd).
                 Defaults to 5.
+            split_file (Optional[str]): Shared split file to load the train/test rows and CV folds from
+                (see BaseEA.load_data_pd). None (default) builds the split here.
         """
-        super().load_data_pd(data, target_label, train_p, one_hot_cols, scalar_cols, n_folds=n_folds)
+        super().load_data_pd(data, target_label, train_p, one_hot_cols, scalar_cols, n_folds=n_folds,
+                             split_file=split_file)
 
         assert self.X_train is not None, "Data must be loaded before building the pipeline space."
+        if self.classification:
+            self._compute_prior_baselines()
+        else:
+            self._compute_mean_baselines()
         # n_classes only shapes classifier spaces (e.g. GB's exponential loss); regression targets
         # have no classes, so labels is None there and n_classes is set to 0 (unused by regressors).
         n_classes = len(self.labels) if self.labels is not None else 0
@@ -563,9 +745,61 @@ class EA(BaseEA):
         )
 
         # provenance archive of every evaluated pipeline, saved by save_results
-        self.eval_archive = CASHArchive()
+        # the archive's key is _genome_key, which reads self.operators, so it is only called after load
+        self.eval_archive = CASHArchive(key_fn=self._genome_key)
 
         return
+
+    def _compute_prior_baselines(self) -> None:
+        """
+        Class-prior log loss for the train set, the test set, and the mean over the CV validation folds.
+
+        A prior predicts, for every row, the class frequencies of the training rows it is compared with (the
+        full training set for train and test, the fold's training part for each fold). These numbers are the
+        best a model can do without features, so a skill score of 0 means "no better than the prior".
+        """
+        assert self.labels is not None and self.y_train is not None and self.y_test is not None
+        assert self.cv_splits is not None
+
+        def class_prior(y_fit: np.ndarray) -> np.ndarray:
+            prior = np.array([np.mean(y_fit == c) for c in self.labels])
+            assert np.all(prior > 0), "every class must appear in the training data it is estimated from"
+            return prior
+
+        prior = class_prior(self.y_train)
+        self.train_prior_log_loss = float(
+            log_loss(self.y_train, np.tile(prior, (len(self.y_train), 1)), labels=self.labels))
+        self.test_prior_log_loss = float(
+            log_loss(self.y_test, np.tile(prior, (len(self.y_test), 1)), labels=self.labels))
+
+        fold_baselines = []
+        for train_idx, val_idx in self.cv_splits:
+            y_tr, y_va = self.y_train[train_idx], self.y_train[val_idx]
+            fold_prior = class_prior(y_tr)
+            fold_baselines.append(log_loss(y_va, np.tile(fold_prior, (len(y_va), 1)), labels=self.labels))
+        self.validation_prior_log_loss = float(np.mean(fold_baselines))
+
+    def _compute_mean_baselines(self) -> None:
+        """
+        Mean-predictor RMSE for the train set, the test set, and the mean over the CV validation folds.
+
+        The regression counterpart of ``_compute_prior_baselines``: a predictor that always returns the mean of
+        the training target. Train and test use the full training set's mean; each fold uses its own training
+        part's mean. A skill score of 0 means "no better than the mean". All values
+        are positive RMSEs.
+        """
+        assert self.y_train is not None and self.y_test is not None
+        assert self.cv_splits is not None
+
+        def mean_rmse(y_fit: np.ndarray, y_eval: np.ndarray) -> float:
+            prediction = np.full(len(y_eval), float(np.mean(y_fit)))
+            return float(root_mean_squared_error(y_eval, prediction))
+
+        self.train_prior_rmse = mean_rmse(self.y_train, self.y_train)
+        self.test_prior_rmse = mean_rmse(self.y_train, self.y_test)
+        fold_baselines = [mean_rmse(self.y_train[train_idx], self.y_train[val_idx])
+                          for train_idx, val_idx in self.cv_splits]
+        self.validation_prior_rmse = float(np.mean(fold_baselines))
 
     def _build_pipeline_space(self) -> None:
         """
@@ -588,8 +822,9 @@ class EA(BaseEA):
         pipeline_space: PipelineSpace = {}
         for node, registry, allow_passthrough in PIPELINE_NODES:
             # the predictor node's registry is task-dependent: classifiers for classification,
-            # regressors for regression (both share the same seven model-family identifiers, except
-            # the kernel-SVM, which is "KSVC" vs. "SVR"). Preprocessing nodes are task-agnostic.
+            # regressors for regression. The two registries share the tree, boosting, KNN, MLP, SGD, bagging and
+            # decision-tree identifiers; the kernel SVM is "KSVC" vs. "SVR" and the linear models differ.
+            # Preprocessing nodes are task-agnostic.
             if node == PREDICTOR_NODE and not self.classification:
                 registry = REGRESSORS
             # empty allow-list means "use every registered component" for this step
@@ -772,8 +1007,42 @@ class EA(BaseEA):
         return genotype, operation, RANDOM_CONSTRUCTION, float("-inf")
 
     def _genome_key(self, genotype: Candidate) -> str:
-        """Canonical archive key of a raw genotype (same encoding as CASHArchive.compute_key)."""
-        return CASHArchive._canonical_key(genotype)
+        """
+        Identity key of a pipeline, used by the archive, the novelty checks, the initial-population check and
+        the TPE history.
+
+        With ``dedup_by_kwargs`` (the default) it is the phenotype key: the canonical serialization of
+        ``{node: {"name": component, "kwargs": eval_parameters(params, random_state=None)}}``, using the same
+        operator instances as ``_resolve_pipeline_steps``. A passthrough node has ``kwargs`` ``{}``. The key
+        leaves out the seed, which is fixed for a run, and it is a pure function of the genes, so
+        ``eval_parameters`` must not draw random numbers. Otherwise it is the canonical serialization of the raw
+        genotype, as before.
+        """
+        if not self.dedup_by_kwargs:
+            return CASHArchive._canonical_key(genotype)
+        phenotype = {}
+        for node in self.node_names:
+            entry = genotype[node]
+            name = entry["name"]
+            ops = self.operators[node][name]
+            kwargs = {} if ops is None else ops.eval_parameters(entry["params"], random_state=None)
+            phenotype[node] = {"name": name, "kwargs": {k: self._key_value(v) for k, v in kwargs.items()}}
+        return CASHArchive._canonical_key(phenotype)
+
+    @staticmethod
+    def _key_value(value: Any) -> Any:
+        """
+        A key-safe form of one ``eval_parameters`` value. scikit-learn objects (the tree inside BAG/ADA, the GP
+        kernels) become ``{"__class__": name, <their get_params(deep=False), recursively>}``. Their ``str()`` is
+        not exact: GP kernels print floats to 3 significant digits, so ``RBF(length_scale=0.123456)`` and
+        ``RBF(length_scale=0.123499)`` would share a key. Tuples become lists; everything else is kept as is.
+        """
+        if hasattr(value, "get_params"):
+            params = value.get_params(deep=False)
+            return {"__class__": type(value).__name__, **{k: EA._key_value(v) for k, v in params.items()}}
+        if isinstance(value, (tuple, list)):
+            return [EA._key_value(v) for v in value]
+        return value
 
     def _is_novel(self, genotype: Candidate) -> bool:
         """True if ``genotype`` is neither archived nor already produced in this generation."""
@@ -803,6 +1072,14 @@ class EA(BaseEA):
 
         start_time = time.time()
         self._search_clock_start = start_time
+
+        # the run's metadata goes to the checkpoint folder before any evaluation, so a run that never finishes
+        # is still identifiable. Writing it draws no random numbers, so the search is unchanged.
+        if self.checkpoint_dir is not None:
+            try:
+                self.write_run_info(self.checkpoint_dir, gens)
+            except OSError as exc:  # a failed report write must not end the search
+                print(f"WARNING: could not write run_info.json: {exc}", flush=True)
 
         # initialize and evaluate the starting population
         self.initialize_population()
@@ -931,7 +1208,8 @@ class EA(BaseEA):
         ``rng.choice`` to break ties among the best.
 
         (A TPE-scored tournament key, ``tpe_selection``, was tried in the HIV TwoKnob sweep and removed:
-        it weakened selection pressure without improving offspring. See Data-Tools/HIV-TwoKnob/REPORT.md.
+        it weakened selection pressure without improving offspring. That report was removed with the HIV
+        experiments on 2026-12-02; it is in git history before then.
         With ``tpe_selection = 0`` that code drew exactly the same random numbers as this one.)
 
         Parameters:
@@ -1111,7 +1389,7 @@ class EA(BaseEA):
                 continue
             seen_keys.add(entry.key)
             assert entry.val_performance is not None, \
-                "Archived evaluation is missing a validation score (errored pipelines are penalized to 0.0, not None)."
+                "Archived evaluation is missing a validation score (errored pipelines are penalized to _error_penalty(), not None)."
             ind = self.eval_archive.build_individual(entry)
             ind.set_val_performance(entry.val_performance * -1.0)  # TPE minimizes, so invert
             samples.append(ind)
@@ -1303,8 +1581,8 @@ class EA(BaseEA):
         # first sighting of each distinct genome is dispatched to Ray as a hard evaluation.
         pending = self._resolve_duplicates(candidates)
 
-        # classification pipelines are scored by ROC-AUC, regression pipelines by R^2 (the
-        # regression task ignores binary_class/labels, which are passed for a uniform call site)
+        # classification and regression pipelines are both scored by ``self.objective`` (ROC-AUC or negative log loss
+        # for classification; negative RMSE or R^2 for regression). The regression task ignores binary_class/labels.
         cv_pipeline = cv_pipeline_classification if self.classification else cv_pipeline_regression
 
         # launch one Ray task per (pending candidate, fold) so every fold evaluates in parallel
@@ -1324,6 +1602,7 @@ class EA(BaseEA):
                     id=model_id,
                     binary_class=self.binary_classification,
                     labels=self.labels,
+                    objective=self.objective,
                 )
                 ray_jobs.append(ref)
                 fold_of[ref] = fold_idx
@@ -1346,11 +1625,11 @@ class EA(BaseEA):
                 # A CASH pipeline can legitimately fail to fit on a fold when its evolved components
                 # are mutually incompatible (e.g. a VarianceThreshold that removes every feature, or
                 # a chi2 kernel on signed input). Such a fold is not an error to abort on -- but a
-                # pipeline that fails on ANY fold is penalized completely (fitness forced to 0.0, see
+                # pipeline that fails on ANY fold is penalized completely (fitness forced to _error_penalty(), see
                 # finalize below) so that only pipelines succeeding across all folds survive into the population.
                 if error < 0.0:
                     pop_results[model_id]['error'] = True
-                    print(f"Pipeline {model_id} failed on a fold (fitness penalized to 0.0).", flush=True)
+                    print(f"Pipeline {model_id} failed on a fold (fitness penalized to {self._error_penalty()}).", flush=True)
 
                 # store this fold's performance in its fold slot for the corresponding pipeline
                 pop_results[model_id]['train_acc'][fold_idx] = train_acc
@@ -1358,16 +1637,18 @@ class EA(BaseEA):
                 pop_results[model_id]['folds_done'] += 1
 
                 # once all folds for this pipeline are in, finalize its CV performance. Any fold
-                # failure is a complete penalty (0.0/0.0), not an average that could still look
+                # failure is a complete penalty (see _error_penalty), not an average that could still look
                 # competitive; only an all-fold success keeps its true mean CV performance.
                 if pop_results[model_id]['folds_done'] == num_folds:
                     errored = pop_results[model_id]['error']
                     # Errored pipelines are penalized to the reliably-worst score so they never
-                    # outrank a real evaluation. For classification (ROC-AUC in [0, 1]) that floor
-                    # is 0.0; for regression (R^2 in (-inf, 1]) 0.0 is NOT the worst -- it is
-                    # "predicts the mean" -- so we use -inf to keep errored pipelines out of the
-                    # good group when the TPE surrogate is fit.
-                    penalty = 0.0 if self.classification else float("-inf")
+                    # outrank a real evaluation. 0.0 is the floor only for ROC-AUC (in [0, 1]). For
+                    # negative log loss (<= 0, and -inf is the worst) and for regression (negative
+                    # RMSE <= 0, or R^2 in (-inf, 1]), 0.0 is NOT the worst -- for log loss it would
+                    # be a perfect score, for R^2 it is "predicts the mean", for RMSE it is a perfect
+                    # fit -- so we use -inf to keep errored pipelines out of the good group when the
+                    # TPE surrogate is fit.
+                    penalty = self._error_penalty()
                     mean_train = penalty if errored else float(np.mean(pop_results[model_id]['train_acc']))
                     mean_val = penalty if errored else float(np.mean(pop_results[model_id]['val_acc']))
                     pending[model_id].set_train_performance(mean_train)
@@ -1479,11 +1760,17 @@ class EA(BaseEA):
         Pipeline is assembled from its genotype -- the same steps as ``evaluation`` (omitting
         "passthrough" nodes, numeric-column-aware scaler) via ``_resolve_pipeline_steps``/``assemble_steps``
         -- fit on the preprocessed training data. Classification pipelines are scored by train/test
-        ROC-AUC (via ``predict_proba``); regression pipelines by train/test R^2 (via ``predict``).
+        the objective (via ``predict_proba``); regression pipelines by train/test ``regression_score`` (via ``predict``).
 
         This is only ever called on the CV-validated best-so-far individual (recovered from the
         provenance archive), which fit successfully on all folds, so no per-fold failure handling
         is needed here.
+
+        For classification, the returned scores use ``self.objective``. The refit model is also scored
+        under both ROC-AUC and log loss, and the four values are stored in ``self._refit_metrics``
+        (log loss is positive here). For regression, the returned scores use ``self.objective`` and the
+        four values stored are train/test RMSE (positive) and train/test R^2. In both cases the dict is
+        reset to None at the start, so a refit that raises leaves it None and the checkpoint row records NaN.
 
         Args:
             individual (Individual): The individual to evaluate.
@@ -1494,6 +1781,7 @@ class EA(BaseEA):
         """
         assert self.X_train is not None and self.X_test is not None, "Data must be loaded before evaluation."
         assert self.y_train is not None and self.y_test is not None, "Data must be loaded before evaluation."
+        self._refit_metrics = None
 
         # preprocess (one-hot only; numerics pass through unscaled) with the base preprocessor,
         # fit on train only
@@ -1509,39 +1797,113 @@ class EA(BaseEA):
         model.fit(X_train_preprocessed, self.y_train)
         complexity = calculate_model_complexity(model)
 
-        # regression pipelines are scored by R^2 (predict); classification by ROC-AUC (predict_proba)
+        # regression pipelines are scored by self.objective (predict); classification by self.objective (predict_proba)
         if not self.classification:
-            train_score = float(r2_score(self.y_train, model.predict(X_train_preprocessed)))
-            test_score = float(r2_score(self.y_test, model.predict(X_test_preprocessed)))
+            train_pred = model.predict(X_train_preprocessed)
+            test_pred = model.predict(X_test_preprocessed)
+            train_score = regression_score(self.y_train, train_pred, self.objective)
+            test_score = regression_score(self.y_test, test_pred, self.objective)
+            # the secondary metrics, from the same two prediction vectors (RMSE is kept positive here)
+            self._refit_metrics = {
+                "train_rmse": float(root_mean_squared_error(self.y_train, train_pred)),
+                "test_rmse": float(root_mean_squared_error(self.y_test, test_pred)),
+                "train_r2": float(r2_score(self.y_train, train_pred)),
+                "test_r2": float(r2_score(self.y_test, test_pred)),
+            }
             return train_score, test_score, complexity
 
         assert self.binary_classification is not None, "Data must be loaded before evaluation."
         train_pred_proba = model.predict_proba(X_train_preprocessed)
         test_pred_proba = model.predict_proba(X_test_preprocessed)
 
-        if self.binary_classification:
-            train_score = float(roc_auc_score(self.y_train, train_pred_proba[:, 1]))
-            test_score = float(roc_auc_score(self.y_test, test_pred_proba[:, 1]))
-        else:
-            train_score = float(roc_auc_score(self.y_train, train_pred_proba, multi_class='ovo', labels=self.labels))
-            test_score = float(roc_auc_score(self.y_test, test_pred_proba, multi_class='ovo', labels=self.labels))
+        binary = self.binary_classification
+        train_score = classification_score(self.y_train, train_pred_proba, self.objective, binary, self.labels)
+        test_score = classification_score(self.y_test, test_pred_proba, self.objective, binary, self.labels)
+        # the secondary metrics, computed on the same two probability matrices (log loss is kept positive)
+        self._refit_metrics = {
+            "train_roc_auc": classification_score(self.y_train, train_pred_proba, "roc_auc", binary, self.labels),
+            "test_roc_auc": classification_score(self.y_test, test_pred_proba, "roc_auc", binary, self.labels),
+            "train_log_loss": -classification_score(self.y_train, train_pred_proba, "log_loss", binary, self.labels),
+            "test_log_loss": -classification_score(self.y_test, test_pred_proba, "log_loss", binary, self.labels),
+        }
 
         return train_score, test_score, complexity
 
     # ------------------------------------------------------------------ results
 
     def checkpoint_columns(self) -> List[str]:
-        """The shared checkpoint columns, then the CASH TPE column."""
-        return super().checkpoint_columns() + CASH_CHECKPOINT_COLUMNS
+        """
+        The shared checkpoint columns, then the task's CASH columns. Classification: the TPE flag, ROC-AUC and
+        log loss, and the class priors. Regression: the TPE flag, RMSE and R^2, and the mean-predictor RMSE baselines.
+        """
+        if self.classification:
+            return super().checkpoint_columns() + CASH_CHECKPOINT_COLUMNS
+        return super().checkpoint_columns() + ["tpe_ready"] + REGRESSION_CHECKPOINT_COLUMNS
 
     def _checkpoint_extra_fields(self, generation: int) -> Dict[str, Any]:
         """
-        TPE column for this generation's checkpoint row: whether the TPE was fitted this generation
-        (set by _fit_tpe). Generation -1 (the initial population) has no TPE fit, so it reports False.
+        The CASH columns of this generation's checkpoint row (see CASH_CHECKPOINT_COLUMNS and
+        REGRESSION_CHECKPOINT_COLUMNS).
+
+        ``tpe_ready`` is whether the TPE was fitted this generation (set by _fit_tpe); generation -1 (the
+        initial population) has no TPE fit, so it reports False. The refit metrics come from the refit of the
+        best model (``self._refit_metrics``, set by model_test_evaluation); they are NaN when the refit failed.
+        The three baselines are constant for the run (class priors for classification, mean-predictor RMSE for
+        regression).
         """
-        if generation < 0:
-            return {"tpe_ready": False}
-        return {"tpe_ready": bool(self.tpe_ready)}
+        fields: Dict[str, Any] = {"tpe_ready": False if generation < 0 else bool(self.tpe_ready)}
+        refit = self._refit_metrics or {}
+        if self.classification:
+            for key in ("train_roc_auc", "test_roc_auc", "train_log_loss", "test_log_loss"):
+                fields[key] = float(refit[key]) if key in refit else float("nan")
+            baseline_keys = ("train_prior_log_loss", "test_prior_log_loss", "validation_prior_log_loss")
+        else:
+            for key in ("train_rmse", "test_rmse", "train_r2", "test_r2"):
+                fields[key] = float(refit[key]) if key in refit else float("nan")
+            baseline_keys = ("train_prior_rmse", "test_prior_rmse", "validation_prior_rmse")
+        for key in baseline_keys:
+            value = getattr(self, key)
+            fields[key] = float("nan") if value is None else float(value)
+        return fields
+
+    def _error_penalty(self) -> float:
+        """
+        Validation (and train) score given to a pipeline that failed on any CV fold: the objective's worst value.
+        0.0 for ROC-AUC (in [0, 1]); -inf for negative log loss, negative RMSE and R^2, where 0.0 would be a perfect
+        (or a mean-predictor) score.
+        """
+        return 0.0 if (self.classification and self.objective == "roc_auc") else float("-inf")
+
+    def write_run_info(self, save_dir: str, gens: int) -> None:
+        """
+        Write ``run_info.json``: the run's identity and settings, written once when evolve() starts. A run that
+        never finishes has no best_results.json, so this file is what identifies it (objective, split file and
+        hash) for the aggregator. ``save_results`` does not change it, and ``best_results.json`` still marks a
+        complete run. The file is written atomically (see ``write_text_atomic``).
+
+        Args:
+            save_dir (str): Folder to write ``run_info.json`` into (created if missing).
+            gens (int): The ``gens`` argument of evolve().
+        """
+        os.makedirs(save_dir, exist_ok=True)
+        info = {
+            "seed": self.seed,
+            "objective": self.objective,
+            "classification": self.classification,
+            "pop_size": self.pop_size,
+            "gens": gens,
+            # the initial population plus one population per generation
+            "planned_evaluations": self.pop_size * (gens + 1),
+            "split_file": self.split_file,
+            "split_sha256": self.split_sha256,
+            "tpe_offspring": self.tpe_offspring,
+            "tournament_size": self.tournament_size,
+            "gamma": self.gamma,
+            # the predictor allow-list as given; an empty list means every registered predictor
+            "predictors": self.allowed_components["predictor"],
+            "started": datetime.now().isoformat(timespec="seconds"),
+        }
+        write_text_atomic(os.path.join(save_dir, "run_info.json"), json.dumps(info, indent=4, default=str))
 
     def save_results(self, save_dir: str) -> None:
         """
@@ -1564,6 +1926,12 @@ class EA(BaseEA):
             "best_eval": self.best_result["best_eval"],
             "best_generation": self.best_result["best_generation"],
             "best_pipeline": self.best_result["genotype"],
+            # the objective, the refit metrics of the best model (null if the refit failed), the baselines of the
+            # task type (null when not computed), and the shared split file (null if none)
+            "objective": self.objective,
+            **self._best_metric_fields(),
+            "split_file": self.split_file,
+            "split_sha256": self.split_sha256,
         }
 
         json_path = os.path.join(save_dir, "best_results.json")
@@ -1584,6 +1952,38 @@ class EA(BaseEA):
         print(f"Total evolution time (mins) saved to: {runtime_path}", flush=True)
 
         return
+
+    def _refit_value(self, key: str) -> Optional[float]:
+        """One of the refit metrics of the best model, or None when there is none (failed refit)."""
+        if self._refit_metrics is None:
+            return None
+        return float(self._refit_metrics[key])
+
+    def _best_metric_fields(self) -> Dict[str, Optional[float]]:
+        """
+        The metric keys of best_results.json for this task type, in file order. Classification: ROC-AUC and log
+        loss of the refit, and the class-prior log-loss baselines. Regression: RMSE and R^2 of the refit, and the
+        mean-predictor RMSE baselines. Values are None when missing.
+        """
+        if self.classification:
+            return {
+                "train_roc_auc": self._refit_value("train_roc_auc"),
+                "test_roc_auc": self._refit_value("test_roc_auc"),
+                "train_log_loss": self._refit_value("train_log_loss"),
+                "test_log_loss": self._refit_value("test_log_loss"),
+                "train_prior_log_loss": self.train_prior_log_loss,
+                "test_prior_log_loss": self.test_prior_log_loss,
+                "validation_prior_log_loss": self.validation_prior_log_loss,
+            }
+        return {
+            "train_rmse": self._refit_value("train_rmse"),
+            "test_rmse": self._refit_value("test_rmse"),
+            "train_r2": self._refit_value("train_r2"),
+            "test_r2": self._refit_value("test_r2"),
+            "train_prior_rmse": self.train_prior_rmse,
+            "test_prior_rmse": self.test_prior_rmse,
+            "validation_prior_rmse": self.validation_prior_rmse,
+        }
 
     def save_archive(self, save_dir: str) -> None:
         """

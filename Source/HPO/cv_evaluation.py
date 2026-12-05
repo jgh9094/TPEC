@@ -282,9 +282,8 @@ def cv_mlp(
         y_train: Training labels
         X_validate: Validation features
         y_validate: Validation labels
-        model_params: Dictionary of hyperparameters for MLPClassifier
-            (the per-layer sizes are recombined into hidden_layer_sizes here; already
-            includes ``random_state`` when the caller seeded eval_parameters)
+        model_params: Output of MLPClassifierParams.eval_parameters for MLPClassifier (it already holds
+            ``hidden_layer_sizes`` and includes ``random_state`` when the caller seeded it)
         id: Identifier for this model instance
         binary_class: True for binary classification, False for multi-class
         labels: Array of all possible class labels
@@ -294,13 +293,7 @@ def cv_mlp(
         status: 1.0 if successful, -1.0 if error occurred
     """
     try:
-        layers = (model_params.get('layer_1'),
-                  model_params.get('layer_2'),
-                  model_params.get('layer_3'),
-                  model_params.get('layer_4'),
-                  model_params.get('layer_5'))
-
-        model = MLPClassifier(hidden_layer_sizes=layers,
+        model = MLPClassifier(hidden_layer_sizes=model_params['hidden_layer_sizes'],
                               activation=model_params.get('activation'),
                               solver=model_params.get('solver'),
                               alpha=model_params.get('alpha'),
@@ -531,22 +524,16 @@ def cv_mlp_reg(
     """
     Train and evaluate an MLPRegressor using Ray, scored with R^2.
 
-    The per-layer sizes are recombined into hidden_layer_sizes here; ``model_params`` already
-    includes ``random_state`` when the caller seeded eval_parameters. ``binary_class`` and
-    ``labels`` are accepted for signature parity and ignored.
+    ``model_params`` is the output of MLPRegressorParams.eval_parameters: it already holds
+    ``hidden_layer_sizes`` and includes ``random_state`` when the caller seeded it. ``binary_class``
+    and ``labels`` are accepted for signature parity and ignored.
 
     NOTE: an MLPRegressor with solver='sgd' can diverge to non-finite weights on large-magnitude
     unscaled targets; the target must be pre-scaled by the caller. Divergence is caught here and
     reported as an error (status -1.0). Returns (id, train_r2, val_r2, status).
     """
     try:
-        layers = (model_params.get('layer_1'),
-                  model_params.get('layer_2'),
-                  model_params.get('layer_3'),
-                  model_params.get('layer_4'),
-                  model_params.get('layer_5'))
-
-        model = MLPRegressor(hidden_layer_sizes=layers,
+        model = MLPRegressor(hidden_layer_sizes=model_params['hidden_layer_sizes'],
                              activation=model_params.get('activation'),
                              solver=model_params.get('solver'),
                              alpha=model_params.get('alpha'),
