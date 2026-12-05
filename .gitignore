@@ -3,6 +3,9 @@ __pycache__/
 main.py
 example.py
 Experiments/Data-Preprocessing/Raw_OpenML_Suite_271_Classification
+Experiments/Data-Preprocessing/OpenML_Suite_269_Regression_CSV
+Experiments/Data-Preprocessing/Raw_OpenML_Suite_269_Regression
+Experiments/Data-Preprocessing/OpenML_Suite_271_Classification_CSV
 *.zip
 .vscode/
 .claude/
