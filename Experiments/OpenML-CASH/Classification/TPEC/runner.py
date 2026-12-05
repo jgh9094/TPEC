@@ -25,7 +25,7 @@ TRANSFORMERS = ['KBinsDiscretizer', 'Binarizer', 'PCA', 'FastICA', 'FeatureAgglo
                 'RBFSampler', 'QuantileTransformer', 'PowerTransformer']
 SELECTORS = ['SelectFwe', 'SelectPercentile', 'VarianceThreshold']
 # predictors: the original seven, then the TPOT-derived families added in Source/ML/classifiers.py. Left out:
-#   LSVC, PA: no predict_proba; wrapped in a sigmoid calibration, but excluded from the sweep (decision D1).
+#   LSVC, PA: no predict_proba, so they cannot be scored with log loss (the CASH EA rejects them for classification).
 #   GPC: O(n^3) in the number of rows, and our largest tasks have 58k-67k rows (decision D2).
 CLASSIFIERS = ['RF', 'ET', 'KSVC', 'GB', 'KNN', 'MLP', 'XGB',
                'LR', 'BAG', 'DT', 'SGD', 'GNB', 'BNB', 'MNB', 'ADA', 'QDA', 'LDA', 'HGB', 'LGBM']
