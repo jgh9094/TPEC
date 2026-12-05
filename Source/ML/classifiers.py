@@ -483,8 +483,8 @@ class LinearSVCParams(ModelParams):
     Parameter space for scikit-learn's LinearSVC.
     ``C`` uses KernelSVC's range (1e-3 to 1e2).
 
-    LinearSVC has no ``predict_proba``, so ``build_estimator`` wraps it in a sigmoid
-    CalibratedClassifierCV.
+    LinearSVC has no ``predict_proba``, so a classification run (log loss, ROC-AUC) cannot score it: the CASH EA
+    leaves it out of the default predictors and rejects it if named (``NO_PROBA_CLASSIFIERS`` in Source/CASH/ea.py).
 
     ``penalty='l1'`` requires ``loss='squared_hinge'`` in scikit-learn, so that loss is forced when the
     sampled penalty is l1 (the sampled ``loss`` gene is then ignored).
@@ -701,8 +701,9 @@ class PassiveAggressiveParams(ModelParams):
     """
     Parameter space for scikit-learn's PassiveAggressiveClassifier.
 
-    PassiveAggressiveClassifier has no ``predict_proba``, so ``build_estimator`` wraps it in a sigmoid
-    CalibratedClassifierCV. The sweep does not use this model (see the OpenML-CASH runner).
+    PassiveAggressiveClassifier has no ``predict_proba``, so a classification run (log loss, ROC-AUC) cannot score
+    it: the CASH EA leaves it out of the default predictors and rejects it if named (``NO_PROBA_CLASSIFIERS`` in
+    Source/CASH/ea.py).
     """
     def __init__(self, ctx: DataContext, offset: float = 1.0e-4):
         super().__init__(param_space={

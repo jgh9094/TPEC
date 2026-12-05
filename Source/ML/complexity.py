@@ -18,7 +18,6 @@ import warnings
 import numpy as np
 from lightgbm import LGBMClassifier, LGBMRegressor
 from sklearn.base import is_classifier, is_regressor
-from sklearn.calibration import CalibratedClassifierCV
 from sklearn.discriminant_analysis import LinearDiscriminantAnalysis, QuadraticDiscriminantAnalysis
 from sklearn.ensemble import (
     RandomForestClassifier, ExtraTreesClassifier, GradientBoostingClassifier,
@@ -86,11 +85,6 @@ def linear_model_complexity(model) -> int:
     return int(np.count_nonzero(model.coef_) + np.count_nonzero(model.intercept_))
 
 
-def calibrated_complexity(calibrated) -> int:
-    # CalibratedClassifierCV fits one base estimator per internal CV fold; score each of them
-    return int(sum(calculate_model_complexity(c.estimator) for c in calibrated.calibrated_classifiers_))
-
-
 def tree_ensemble_complexity(ensemble) -> int:
     # bagging and AdaBoost keep one fitted decision tree per member in estimators_
     return int(sum(tree_complexity(tree) for tree in ensemble.estimators_))
@@ -154,7 +148,6 @@ COMPLEXITY_PER_ESTIMATOR = {
     LinearSVC: linear_model_complexity,
     PassiveAggressiveClassifier: linear_model_complexity,
     LinearDiscriminantAnalysis: linear_model_complexity,
-    CalibratedClassifierCV: calibrated_complexity,
     DecisionTreeClassifier: tree_complexity,
     BaggingClassifier: tree_ensemble_complexity,
     AdaBoostClassifier: tree_ensemble_complexity,
